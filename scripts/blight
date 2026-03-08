@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+IMAGE_NAME="${BUSYLIGHT_IMAGE:-localhost/busylight:latest}"
+CONTAINER_NAME="${BUSYLIGHT_CONTAINER_NAME:-busylight-api}"
+API_HOST_PORT="${BUSYLIGHT_API_PORT:-8000}"
+BUSYLIGHT_HARDENED="${BUSYLIGHT_HARDENED:-1}"
+BUSYLIGHT_PIDS_LIMIT="${BUSYLIGHT_PIDS_LIMIT:-128}"
+BUSYLIGHT_MEMORY_LIMIT="${BUSYLIGHT_MEMORY_LIMIT:-256m}"
+BUSYLIGHT_TMPFS_SIZE="${BUSYLIGHT_TMPFS_SIZE:-64m}"
+BUSYLIGHT_READ_ONLY="${BUSYLIGHT_READ_ONLY:-1}"
+SELINUX_LABEL_OPT="${BUSYLIGHT_SELINUX_LABEL_OPT:-}"
+APPARMOR_OPT="${BUSYLIGHT_APPARMOR_OPT:-}"
+
+need_cmd() {
+  command -v "$1" >/dev/null 2>&1 || {
+    echo "Error: '$1' is required but not installed." >&2
+    exit 1
+  }
+}
+
+build_image_if_missing() {
+  if ! podman image exists "$IMAGE_NAME"; then
+    echo "Building image $IMAGE_NAME ..."
+    podman build -t "$IMAGE_NAME" -f Containerfile .
+  fi
+}
+
+detect_security_opts() {
+  if [[ -z "$SELINUX_LABEL_OPT" ]] && [[ -e /sys/fs/selinux/enforce ]]; then
+    SELINUX_LABEL_OPT="--security-opt=label=disable"
+  fi
+}
+
+collect_device_args() {
+  local -a args
+
+  if [[ -d /dev/bus/usb ]]; then
+    args+=(--device /dev/bus/usb)
+  fi
+
+  shopt -s nullglob
+  for dev in /dev/hidraw* /dev/ttyUSB* /dev/ttyACM*; do
+    args+=(--device "$dev")
+  done
+  shopt -u nullglob
+
+  if ((${#args[@]})); then
+    printf '%s\n' "${args[@]}"
+  fi
+}
+
+run_cli() {
+  local -a device_args
+  local -a harden_args
+  mapfile -t device_args < <(collect_device_args)
+  mapfile -t harden_args < <(collect_harden_args)
+
+  # Clean up stale CLI containers left by interrupted runs.
+  local stale_ids
+  stale_ids="$(podman ps -aq --filter label=io.busylight.cli=1 || true)"
+  if [[ -n "${stale_ids}" ]]; then
+    podman rm -f ${stale_ids} >/dev/null 2>&1 || true
+  fi
+
+  if podman ps --format '{{.Names}}' | grep -Fxq "$CONTAINER_NAME"; then
+    echo "API container '$CONTAINER_NAME' is running; stopping it to free the USB device for CLI control." >&2
+    podman rm -f "$CONTAINER_NAME" >/dev/null
+  fi
+
+  podman run --rm \
+    --label io.busylight.cli=1 \
+    --group-add keep-groups \
+    "${harden_args[@]}" \
+    "${device_args[@]}" \
+    "$IMAGE_NAME" "$@"
+}
+
+run_api() {
+  local -a device_args
+  local -a harden_args
+  mapfile -t device_args < <(collect_device_args)
+  mapfile -t harden_args < <(collect_harden_args)
+
+  podman rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+
+  podman run -d \
+    --name "$CONTAINER_NAME" \
+    --restart unless-stopped \
+    --group-add keep-groups \
+    "${harden_args[@]}" \
+    -p "${API_HOST_PORT}:8000" \
+    "${device_args[@]}" \
+    --entrypoint busyserve \
+    "$IMAGE_NAME" \
+    --host 0.0.0.0 --port 8000
+
+  echo "busyserve is running in container '$CONTAINER_NAME' on http://127.0.0.1:${API_HOST_PORT}"
+}
+
+stop_api() {
+  podman rm -f "$CONTAINER_NAME"
+}
+
+collect_harden_args() {
+  local -a args
+
+  if [[ "$BUSYLIGHT_HARDENED" == "1" ]]; then
+    args+=(--cap-drop=all)
+    args+=(--security-opt=no-new-privileges)
+    args+=(--pids-limit "$BUSYLIGHT_PIDS_LIMIT")
+    args+=(--memory "$BUSYLIGHT_MEMORY_LIMIT")
+
+    if [[ "$BUSYLIGHT_READ_ONLY" == "1" ]]; then
+      # Keep rootfs immutable while allowing temp files.
+      args+=(--read-only)
+      args+=(--read-only-tmpfs=true)
+      args+=(--tmpfs "/tmp:rw,noexec,nosuid,size=${BUSYLIGHT_TMPFS_SIZE}")
+    fi
+  fi
+
+  if [[ -n "$SELINUX_LABEL_OPT" ]]; then
+    args+=("$SELINUX_LABEL_OPT")
+  fi
+
+  if [[ -n "$APPARMOR_OPT" ]]; then
+    args+=("$APPARMOR_OPT")
+  fi
+
+  if ((${#args[@]})); then
+    printf '%s\n' "${args[@]}"
+  fi
+}
+
+need_cmd podman
+detect_security_opts
+build_image_if_missing
+
+subcommand="${1:-}"
+case "$subcommand" in
+  api)
+    shift
+    if [[ "${1:-}" =~ ^[0-9]+$ ]]; then
+      API_HOST_PORT="$1"
+      shift
+    fi
+    run_api "$@"
+    ;;
+  stop-api)
+    stop_api
+    ;;
+  shell)
+    shift
+    local_cmd=("${@:-bash}")
+    podman run --rm -it \
+      --group-add keep-groups \
+      --entrypoint "${local_cmd[0]}" \
+      "$IMAGE_NAME" "${local_cmd[@]:1}"
+    ;;
+  *)
+    run_cli "$@"
+    ;;
+esac
